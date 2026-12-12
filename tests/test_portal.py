@@ -9,7 +9,7 @@ class PortalTest(unittest.TestCase):
     def setUp(self):
         app.config.update(TESTING=True,SESSION_COOKIE_SECURE=False,PASSKEY_ORIGIN='https://guildsync.motrish.de',GUILD_STORAGE_LIMIT=16*1024*1024,GUILD_DAILY_UPLOAD_LIMIT=64*1024*1024)
         with connect() as db:
-            for table in ("passkey_challenges","passkeys","totp_enrollment","web_sessions","admin_mfa","security_audit","upload_budget","discord_raid_posts","discord_baseline","discord_seen","discord_config","raid_role_visibility","guild_view_data","guild_view_visibility","item_tooltips","item_catalog","ginvite_crafters","recipe_visibility","recipe_catalog","ginvite_rosters","ginvite_visibility","personal_feeds","hidden_events","members","guild_keys","guilds","users","attempts","snapshots"):
+            for table in ("account_calendars","character_claims","claim_requests","armory_attempt","armory_cache","passkey_challenges","passkeys","totp_enrollment","web_sessions","admin_mfa","security_audit","upload_budget","discord_raid_posts","discord_baseline","discord_seen","discord_config","raid_role_visibility","guild_view_data","guild_view_visibility","item_tooltips","item_catalog","ginvite_crafters","recipe_visibility","recipe_catalog","ginvite_rosters","ginvite_visibility","personal_feeds","hidden_events","members","guild_keys","guilds","users","attempts","snapshots"):
                 db.execute("DELETE FROM "+table)
             db.execute("INSERT INTO users(id,username,password,admin) VALUES (1,'leader',?,1)",(generate_password_hash("test-password-123"),))
             db.execute("INSERT INTO guilds(id,realm,name,owner,approved,visibility,calendar,names,statuses) VALUES ('g1','Forever','Guild A',1,1,'public',1,1,1)")
@@ -386,3 +386,68 @@ class SecurityRegressionTests(PortalTest):
         self.assertTrue(transferred)
         self.assertEqual(response.status_code,404)
         with connect() as db:self.assertEqual(db.execute("SELECT count(*) FROM guild_keys").fetchone()[0],2)
+
+class CharacterProfileTests(PortalTest):
+    def test_profile_claim_and_calendar(self):
+        import json,hashlib
+        stamp=int(time.time())
+        with connect() as db:
+            db.execute("INSERT INTO ginvite_visibility VALUES ('g1',1)")
+            db.execute("INSERT INTO ginvite_rosters VALUES (?,?,?)",("g1",stamp,json.dumps([dict(name="Testmage",level=60,classToken="MAGE"),dict(name="Twink",level=50,main="Testmage",classToken="PRIEST"),dict(name="Other",level=60)])))
+            db.execute("INSERT INTO users(id,username,password) VALUES (2,'member',?)",(generate_password_hash("test-password-123"),))
+            db.execute("INSERT INTO users(id,username,password) VALUES (3,'outsider',?)",(generate_password_hash("test-password-123"),))
+            kid=db.execute("INSERT INTO guild_keys(guild_id,digest,kind,label,created) VALUES ('g1',?,'viewer','member',0)",(hashlib.sha256(b"member-key").hexdigest(),)).lastrowid
+            db.execute("INSERT INTO members VALUES ('g1',2,?)",(kid,))
+        self.assertIn("Ausrüstung",self.c.get("/guild/g1/character/Testmage").get_data(as_text=True))
+        self.assertEqual(self.c.get("/guild/g2/character/Testmage").status_code,404)
+        def login(client,name):
+            client.get("/login")
+            with client.session_transaction() as s:csrf=s["csrf"]
+            self.assertEqual(client.post("/login",data=dict(csrf=csrf,username=name,password="test-password-123")).status_code,302)
+        def post(client,path,**data):
+            client.get("/my-characters")
+            with client.session_transaction() as s:csrf=s["csrf"]
+            return client.post(path,data=dict(csrf=csrf,**data))
+        member=app.test_client();login(member,"member")
+        outsider=app.test_client();login(outsider,"outsider")
+        self.assertEqual(post(outsider,"/guild/g1/claim",name="Testmage").status_code,404)
+        self.assertEqual(post(member,"/guild/g1/claim",name="Twink").status_code,302)
+        with connect() as db:
+            rid=db.execute("SELECT id FROM claim_requests").fetchone()[0]
+            self.assertEqual(db.execute("SELECT count(*) FROM character_claims").fetchone()[0],0)
+        self.assertEqual(post(member,f"/guild/g1/claims/{rid}",action="approve").status_code,404)
+        self.login()
+        self.assertEqual(post(self.c,f"/guild/g1/claims/{rid}",action="approve").status_code,302)
+        self.assertIn("Twink",member.get("/my-characters").get_data(as_text=True))
+        events=[dict(self.payload["events"][0],id="accepted",title="Accepted raid"),dict(self.payload["events"][0],id="invited",title="Invited raid",participants=[dict(name="Twink",status=0,level=50)]),dict(self.payload["events"][0],id="foreign",title="Foreign raid",participants=[dict(name="Other",status=6,level=60)]),dict(self.payload["events"][0],id="available",title="Available raid",participants=[dict(name="Twink",status=1,level=50)])]
+        self.assertEqual(self.upload(payload=dict(self.payload,events=events)).status_code,200)
+        self.assertIn("Available raid",member.get("/my-characters?mode=accepted").get_data(as_text=True))
+        self.assertNotIn("Invited raid",member.get("/my-characters?mode=accepted").get_data(as_text=True))
+        for mode in ("all","accepted"):
+            page=post(member,"/my-characters/calendar",mode=mode).get_data(as_text=True)
+            token=re.search(r"/my-calendar/(gwa_[A-Za-z0-9_-]+)\.ics",page).group(1)
+            path="/my-calendar/"+token+".ics"
+            feed=self.c.get(path).get_data(as_text=True)
+            self.assertIn("Accepted raid",feed)
+            self.assertIn("Available raid",feed)
+            self.assertEqual("Invited raid" in feed,mode=="all")
+            self.assertNotIn("Foreign raid",feed)
+        with connect() as db:db.execute("INSERT INTO hidden_events VALUES ('g1','accepted')")
+        self.assertNotIn("Accepted raid",self.c.get(path).get_data(as_text=True))
+        self.assertIn("Available raid",self.c.get(path).get_data(as_text=True))
+        with connect() as db:db.execute("UPDATE guild_keys SET revoked=1 WHERE id=?",(kid,))
+        self.assertNotIn("Available raid",self.c.get(path).get_data(as_text=True))
+    def test_designed_duplicate_username(self):
+        self.c.get("/register")
+        with self.c.session_transaction() as s:csrf=s["csrf"]
+        response=self.c.post("/register",data=dict(csrf=csrf,username="leader",password="test-password-123"))
+        self.assertEqual(response.status_code,409)
+        self.assertIn("Benutzername bereits vergeben",response.get_data(as_text=True))
+        self.assertIn("error-page",response.get_data(as_text=True))
+    def test_armory_parser(self):
+        from armory import clean_equipment,character_slug
+        self.assertEqual(character_slug("Test Mage"),"test-mage")
+        self.assertEqual(character_slug("../wrong"),"")
+        d=dict(character=dict(name="Test Mage"),equipped_items=[dict(item=dict(id=42),name="Test item",slot=dict(name="Kopf"),quality=dict(type="EPIC"),level=dict(value=60))])
+        self.assertEqual(clean_equipment(d,"test-mage")[0]["quality"],4)
+        with self.assertRaises(ValueError):clean_equipment(d,"other")

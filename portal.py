@@ -66,6 +66,8 @@ def install(app, connect, valid):
         CREATE TABLE IF NOT EXISTS personal_feeds (digest TEXT PRIMARY KEY, guild_id TEXT NOT NULL, user_id INTEGER NOT NULL, character TEXT NOT NULL, created INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS attempts (bucket TEXT PRIMARY KEY, start INTEGER NOT NULL, count INTEGER NOT NULL);
         """)
+        from armory import SCHEMA as ARMORY_SCHEMA
+        db.executescript(ARMORY_SCHEMA)
         initialize_assets(db)
         db.executescript(DISCORD_SCHEMA)
         db.executescript(SECURITY_SCHEMA)
@@ -76,6 +78,11 @@ def install(app, connect, valid):
         CREATE TABLE IF NOT EXISTS passkey_challenges (binding TEXT PRIMARY KEY,kind TEXT NOT NULL,user_id INTEGER,origin TEXT NOT NULL,challenge BLOB NOT NULL,expires INTEGER NOT NULL);
         """)
         db.execute("DELETE FROM portal_config WHERE name LIKE 'mfa_pending:%'")
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS character_claims (guild_id TEXT NOT NULL REFERENCES guilds(id),character_key TEXT NOT NULL,user_id INTEGER NOT NULL REFERENCES users(id),name TEXT NOT NULL,PRIMARY KEY(guild_id,character_key));
+        CREATE TABLE IF NOT EXISTS claim_requests (id INTEGER PRIMARY KEY,guild_id TEXT NOT NULL REFERENCES guilds(id),user_id INTEGER NOT NULL REFERENCES users(id),main_key TEXT NOT NULL,names TEXT NOT NULL,created INTEGER NOT NULL,UNIQUE(guild_id,user_id,main_key));
+        CREATE TABLE IF NOT EXISTS account_calendars (digest TEXT PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id),mode TEXT NOT NULL,created INTEGER NOT NULL);
+        """)
         db.execute("INSERT OR IGNORE INTO portal_config VALUES ('session_secret',?)",(secrets.token_hex(32),))
         for realm,name in db.execute("SELECT realm,guild FROM snapshots").fetchall():
             db.execute("INSERT OR IGNORE INTO guilds(id,realm,name) VALUES (?,?,?)",(secrets.token_urlsafe(15),realm,name))
@@ -181,6 +188,24 @@ def install(app, connect, valid):
         response.headers["Cache-Control"]="private, no-store"
         response.headers["Content-Security-Policy"]="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
         return response
+
+    @app.errorhandler(400)
+    @app.errorhandler(401)
+    @app.errorhandler(403)
+    @app.errorhandler(404)
+    @app.errorhandler(405)
+    @app.errorhandler(409)
+    @app.errorhandler(413)
+    @app.errorhandler(429)
+    @app.errorhandler(500)
+    @app.errorhandler(503)
+    def styled_error(error):
+        code=error.code
+        if request.path.startswith("/api/"):return jsonify(error=error.name),code
+        labels={400:"Ungültige Eingabe",401:"Anmeldung erforderlich",403:"Kein Zugriff",404:"Seite nicht gefunden",405:"Aktion nicht verfügbar",409:"Konflikt",413:"Daten zu groß",429:"Zu viele Anfragen",500:"Interner Fehler",503:"Dienst nicht verfügbar"}
+        detail="Die Anfrage konnte nicht verarbeitet werden."
+        if code in (400,409,413,429):detail=error.description
+        return render_template("portal.html",view="error",error_code=code,error_title=labels[code],error_detail=detail),code
 
     def raid_roles_visible(obj):
         row=one("SELECT visible FROM raid_role_visibility WHERE guild_id=?",(obj["id"],))
@@ -515,6 +540,8 @@ def install(app, connect, valid):
             write_owner(db,gid,"guild.approve",True)
             db.execute("UPDATE guilds SET approved=1,owner=? WHERE id=?",(u["id"],gid))
             db.execute("DELETE FROM personal_feeds WHERE guild_id=?",(gid,))
+            db.execute("DELETE FROM character_claims WHERE guild_id=?",(gid,))
+            db.execute("DELETE FROM claim_requests WHERE guild_id=?",(gid,))
             db.execute("UPDATE guild_keys SET revoked=1 WHERE guild_id=?",(gid,))
             db.execute("UPDATE discord_config SET enabled=0 WHERE guild_id=?",(gid,))
         return redirect(url_for("portal.settings",gid=gid))
@@ -533,7 +560,9 @@ def install(app, connect, valid):
         if privileged or roster_visible(obj):result.append(("roster","Mitglieder",url_for("portal.roster_page",gid=gid)))
         if privileged or recipes_visible(obj):result.append(("recipes","Rezepte & Berufe",url_for("portal.recipe_page",gid=gid)))
         if privileged or module_visible(obj,"wishlist"):result.append(("wishlist",MODULES["wishlist"][0],url_for("portal.module_page",gid=gid,module="wishlist")))
-        if privileged:result.append(("settings","Einstellungen",url_for("portal.settings",gid=gid)))
+        if privileged:
+            result.append(("claims","Charakterzuordnung",url_for("portal.claim_admin",gid=gid)))
+            result.append(("settings","Einstellungen",url_for("portal.settings",gid=gid)))
         return result
     @bp.get("/guild/<gid>/overview")
     def guild_overview(gid):
@@ -697,6 +726,195 @@ def install(app, connect, valid):
             if not p.get("level") or calendar_row["exported"]>=(row["exported"] if row else 0):
                 p["level"]=member["level"]
         return dict(exportedAt=max(row["exported"] if row else 0,calendar_row["exported"] if native else 0),characters=characters,groups=group_characters(characters))
+    def member_of(db,gid,uid):
+        return bool(db.execute("""SELECT 1 FROM guilds g WHERE g.id=? AND g.approved=1 AND
+        (g.owner=? OR EXISTS(SELECT 1 FROM members m JOIN guild_keys k ON k.id=m.key_id WHERE m.guild_id=g.id AND m.user_id=? AND k.guild_id=g.id AND k.kind='viewer' AND k.revoked=0))""",(gid,uid,uid)).fetchone())
+    def claim_groups(db,obj):
+        row=db.execute("SELECT payload FROM ginvite_rosters WHERE guild_id=?",(obj["id"],)).fetchone()
+        native=db.execute("SELECT payload FROM snapshots WHERE realm=? COLLATE NOCASE AND guild=? COLLATE NOCASE",(obj["realm"],obj["name"])).fetchone()
+        people=json.loads(row[0]) if row else []
+        names={p["name"].casefold() for p in people}
+        for p in json.loads(native[0]).get("guildMembers",[]) if native else []:
+            if p["name"].casefold() not in names:people.append(p)
+        return group_characters(people)
+    def find_group(db,obj,key):
+        for group in claim_groups(db,obj):
+            if key in {p["name"].casefold() for p in [group["main"]]+group["twinks"]}:return group
+        return None
+    def owned_characters(uid):
+        with connect() as db:
+            db.row_factory=sqlite3.Row
+            claims=db.execute("SELECT c.*,g.name AS guild_name,g.realm FROM character_claims c JOIN guilds g ON c.guild_id=g.id WHERE c.user_id=? AND g.approved=1 ORDER BY g.name,c.name",(uid,)).fetchall()
+            return [dict(p) for p in claims if member_of(db,p["guild_id"],uid)]
+    @bp.get("/guild/<gid>/character/<path:name>")
+    def character_page(gid,name):
+        if len(name)>200:abort(404)
+        obj=guild(gid)
+        roster=ginvite_roster(obj)
+        if not roster:abort(404)
+        person=next((p for p in roster["characters"] if p["name"].casefold()==name.casefold()),None)
+        if not person:abort(404)
+        group=next((x for x in roster["groups"] if person["name"].casefold() in {p["name"].casefold() for p in [x["main"]]+x["twinks"]}),None)
+        key=person["name"].casefold()
+        privileged=owner(obj)
+        profs=[];recipe_list=[];wish=[];loot_rows=[]
+        items={}
+        if privileged or recipes_visible(obj) or module_visible(obj,"wishlist") or module_visible(obj,"loot"):
+            items={r["id"]:dict(r) for r in rows("SELECT * FROM item_catalog")}
+        if privileged or recipes_visible(obj):
+            crafter=one("SELECT payload FROM ginvite_crafters WHERE guild_id=? AND character_key=?",(gid,key))
+            if crafter:
+                data=json.loads(crafter["payload"]);profs=data["professions"]
+                recipe_list,_=search_recipes([data],rows("SELECT spell,item,name,english,profession FROM recipe_catalog"),items=items)
+        for module,target in (("wishlist",wish),("loot",loot_rows)):
+            if not (privileged or module_visible(obj,module)):continue
+            row=one("SELECT payload FROM guild_view_data WHERE guild_id=? AND module=?",(gid,module))
+            for v in json.loads(row["payload"]) if row else []:
+                if v["character"].casefold()!=key:continue
+                meta=items.get(v["itemId"],{})
+                target.append(dict(v,itemName=meta.get("name","Item #"+str(v["itemId"])),icon=meta.get("icon",FALLBACK),quality=meta.get("quality",1)))
+        with connect() as db:can_claim=bool(g.user and member_of(db,gid,g.user["id"]))
+        claimed=one("SELECT user_id FROM character_claims WHERE guild_id=? AND character_key=?",(gid,key))
+        # Optional Blizzard API is consulted only for an authorized visible profile.
+        from armory import equipment
+        gear=equipment(connect,obj["realm"],person["name"],person.get("classToken",""),testing=app.testing)
+        return render_template("portal.html",view="character",guild=obj,person=person,group=group,profs=profs,character_recipes=recipe_list[:100],recipe_total=len(recipe_list),wish=wish[:100],character_loot=sorted(loot_rows,key=lambda v:-v["timestamp"])[:30],gear=gear,can_claim=can_claim,claimed=bool(claimed),own_claim=bool(claimed and g.user and claimed["user_id"]==g.user["id"]),manage=privileged)
+    @bp.post("/guild/<gid>/claim")
+    def claim(gid):
+        require_login()
+        rate("claim:"+str(g.user["id"]),10,3600)
+        name=request.form.get("name","")
+        if not 0<len(name)<=200:abort(400)
+        with connect() as db:
+            user=write_user(db)
+            obj=db.execute("SELECT * FROM guilds WHERE id=?",(gid,)).fetchone()
+            if not obj or not member_of(db,gid,user["id"]):abort(404)
+            if obj["owner"]!=user["id"] and not user["admin"] and not db.execute("SELECT 1 FROM ginvite_visibility WHERE guild_id=? AND visible=1",(gid,)).fetchone():abort(404)
+            group=find_group(db,obj,name.casefold())
+            if not group:abort(404)
+            people=[group["main"]]+group["twinks"]
+            keys=[p["name"].casefold() for p in people]
+            if len(keys)>100:abort(400)
+            for key in keys:
+                existing=db.execute("SELECT user_id FROM character_claims WHERE guild_id=? AND character_key=?",(gid,key)).fetchone()
+                if existing and existing[0]!=user["id"]:abort(409,"Mindestens ein Charakter ist bereits einem anderen Account zugeordnet.")
+            if db.execute("SELECT count(*) FROM claim_requests WHERE user_id=?",(user["id"],)).fetchone()[0]>=20 and not db.execute("SELECT 1 FROM claim_requests WHERE guild_id=? AND user_id=? AND main_key=?",(gid,user["id"],keys[0])).fetchone():abort(429)
+            db.execute("INSERT INTO claim_requests(guild_id,user_id,main_key,names,created) VALUES (?,?,?,?,?) ON CONFLICT(guild_id,user_id,main_key) DO UPDATE SET names=excluded.names,created=excluded.created",(gid,user["id"],keys[0],json.dumps(keys),int(time.time())))
+            audit(db,user["id"],"claim.request",gid)
+        flash("Antrag auf Main- und Twink-Zuordnung erstellt.")
+        return redirect(url_for("portal.my_characters"))
+    @bp.get("/guild/<gid>/claims")
+    def claim_admin(gid):
+        obj=manage(gid)
+        requests=rows("SELECT c.*,u.username FROM claim_requests c JOIN users u ON u.id=c.user_id WHERE guild_id=? ORDER BY created",(gid,))
+        pending=[dict(r,characters=json.loads(r["names"])) for r in requests]
+        assigned=rows("SELECT c.*,u.username FROM character_claims c JOIN users u ON u.id=c.user_id WHERE guild_id=? ORDER BY c.name",(gid,))
+        return render_template("portal.html",view="claims",guild=obj,pending=pending,assigned=assigned)
+    @bp.post("/guild/<gid>/claims/<int:rid>")
+    def decide_claim(gid,rid):
+        action=request.form.get("action")
+        if action not in ("approve","reject"):abort(400)
+        with connect() as db:
+            obj=write_owner(db,gid,"claim."+action)
+            row=db.execute("SELECT * FROM claim_requests WHERE id=? AND guild_id=?",(rid,gid)).fetchone()
+            if not row:abort(404)
+            if action=="approve":
+                if not member_of(db,gid,row["user_id"]):abort(409,"Mitgliedschaft nicht mehr gültig.")
+                group=find_group(db,obj,row["main_key"])
+                if not group:abort(409,"Charaktergruppe nicht mehr verfügbar.")
+                people=[group["main"]]+group["twinks"]
+                if {p["name"].casefold() for p in people}!=set(json.loads(row["names"])) or group["main"]["name"].casefold()!=row["main_key"]:abort(409,"Charaktergruppe geändert; neuen Antrag anfordern.")
+                existing_count=db.execute("SELECT count(*) FROM character_claims WHERE user_id=?",(row["user_id"],)).fetchone()[0]
+                new_count=sum(1 for p in people if not db.execute("SELECT 1 FROM character_claims WHERE guild_id=? AND character_key=?",(gid,p["name"].casefold())).fetchone())
+                if existing_count+new_count>200:abort(429,"Maximale Charakteranzahl erreicht.")
+                for p in people:
+                    key=p["name"].casefold()
+                    old=db.execute("SELECT user_id FROM character_claims WHERE guild_id=? AND character_key=?",(gid,key)).fetchone()
+                    if old and old[0]!=row["user_id"]:abort(409,"Charakter bereits zugeordnet.")
+                    db.execute("INSERT OR IGNORE INTO character_claims VALUES (?,?,?,?)",(gid,key,row["user_id"],p["name"]))
+            db.execute("DELETE FROM claim_requests WHERE id=?",(rid,))
+        return redirect(url_for("portal.claim_admin",gid=gid))
+    @bp.post("/guild/<gid>/claim-release")
+    def release_claim(gid):
+        name=request.form.get("name","").casefold()
+        with connect() as db:
+            user=write_user(db)
+            obj=db.execute("SELECT * FROM guilds WHERE id=?",(gid,)).fetchone()
+            if not obj:abort(404)
+            if user["admin"] or obj["owner"]==user["id"]:
+                db.execute("DELETE FROM character_claims WHERE guild_id=? AND character_key=?",(gid,name))
+            else:db.execute("DELETE FROM character_claims WHERE guild_id=? AND character_key=? AND user_id=?",(gid,name,user["id"]))
+            audit(db,user["id"],"claim.release",gid)
+        return redirect(url_for("portal.my_characters"))
+    def personal_events(uid,mode,limit=5000):
+        """Read claims, membership and calendar visibility in the same SQLite snapshot."""
+        result=[]
+        with connect() as db:
+            db.execute("BEGIN")
+            db.row_factory=sqlite3.Row
+            groups={}
+            for row in db.execute("""SELECT c.guild_id,c.character_key,g.realm,g.name,g.timezone FROM character_claims c
+              JOIN guilds g ON g.id=c.guild_id
+              WHERE c.user_id=? AND g.approved=1 AND g.calendar=1 AND g.names=1 AND g.statuses=1
+              AND (g.owner=? OR EXISTS(SELECT 1 FROM members m JOIN guild_keys k ON k.id=m.key_id
+                 WHERE m.guild_id=g.id AND m.user_id=? AND k.guild_id=g.id AND k.kind='viewer' AND k.revoked=0))
+              ORDER BY g.id,c.character_key""",(uid,uid,uid)):
+                if row["guild_id"] not in groups:groups[row["guild_id"]]=(row,set())
+                groups[row["guild_id"]][1].add(row["character_key"])
+            for gid,(obj,keys) in groups.items():
+                snap=db.execute("SELECT payload FROM snapshots WHERE realm=? COLLATE NOCASE AND guild=? COLLATE NOCASE",(obj["realm"],obj["name"])).fetchone()
+                if not snap:continue
+                data=json.loads(snap[0])
+                hidden={r[0] for r in db.execute("SELECT event_id FROM hidden_events WHERE guild_id=?",(gid,))}
+                tz=ZoneInfo(obj["timezone"])
+                now=dt.datetime.now(tz).date()
+                stamp=dt.datetime.fromtimestamp(data["exportedAt"],dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                for e in data["events"]:
+                    local=dt.datetime.fromisoformat(e["startTime"])
+                    if e["id"] in hidden or local.date()<now or not e.get("participantsComplete"):continue
+                    matched=[p for p in e.get("participants",[]) if p["name"].casefold() in keys and (mode=="all" or p.get("status") in (1,3,6))]
+                    if not matched:continue
+                    start=local.replace(tzinfo=tz).astimezone(dt.timezone.utc)
+                    result.append(dict(guild_id=gid,guild=obj["name"],id=e["id"],title=e["title"],start=start.strftime("%Y%m%dT%H%M%SZ"),display_start=local.strftime("%d.%m.%Y %H:%M")+" · "+obj["timezone"],stamp=stamp,people=matched))
+        result.sort(key=lambda e:(e["start"],e["guild_id"],e["id"]))
+        return result[:limit]
+    @bp.get("/my-characters")
+    def my_characters():
+        require_login()
+        uid=g.user["id"]
+        mode=request.args.get("mode","all")
+        if mode not in ("all","accepted"):mode="all"
+        return render_template("portal.html",view="my-characters",my_events=personal_events(uid,mode,50),calendar_mode=mode,claims=owned_characters(uid),pending=rows("SELECT c.*,g.name AS guild_name FROM claim_requests c JOIN guilds g ON c.guild_id=g.id WHERE c.user_id=?",(uid,)),account_feeds=rows("SELECT digest,mode,created FROM account_calendars WHERE user_id=?",(uid,)))
+    @bp.post("/my-characters/calendar")
+    def account_calendar_create():
+        mode=request.form.get("mode")
+        if mode not in ("all","accepted"):abort(400)
+        token="gwa_"+secrets.token_urlsafe(32)
+        with connect() as db:
+            user=write_user(db)
+            if db.execute("SELECT count(*) FROM account_calendars WHERE user_id=?",(user["id"],)).fetchone()[0]>=10:abort(429)
+            db.execute("INSERT INTO account_calendars VALUES (?,?,?,?)",(digest(token),user["id"],mode,int(time.time())))
+            audit(db,user["id"],"calendar.create")
+        return render_template("portal.html",view="account-calendar-key",calendar_token=token)
+    @bp.post("/my-characters/calendar/revoke")
+    def account_calendar_revoke():
+        with connect() as db:
+            user=write_user(db)
+            db.execute("DELETE FROM account_calendars WHERE digest=? AND user_id=?",(request.form.get("id",""),user["id"]))
+            audit(db,user["id"],"calendar.revoke")
+        return redirect(url_for("portal.my_characters"))
+    @bp.get("/my-calendar/<token>.ics")
+    def account_calendar(token):
+        if len(token)>100:abort(404)
+        rate("account-calendar-ip:"+str(request.remote_addr),120,60)
+        row=one("SELECT * FROM account_calendars WHERE digest=?",(digest(token),))
+        if not row:abort(404)
+        lines=["BEGIN:VCALENDAR","VERSION:2.0","PRODID:-//Guildwatch//Personal Calendar//DE","CALSCALE:GREGORIAN","X-WR-CALNAME:Guildwatch"]
+        for e in personal_events(row["user_id"],row["mode"]):
+            uid=hashlib.sha256((e["guild_id"]+":"+e["id"]).encode()).hexdigest()+"@guildwatch"
+            lines+=["BEGIN:VEVENT","UID:"+uid,"DTSTAMP:"+e["stamp"],"DTSTART:"+e["start"],"SUMMARY:"+escape_ics(e["title"]),"DESCRIPTION:"+escape_ics(e["guild"]+" · "+", ".join(p["name"] for p in e["people"])),"END:VEVENT"]
+        lines.append("END:VCALENDAR")
+        return Response("\r\n".join(fold(line) for line in lines)+"\r\n",mimetype="text/calendar")
     @bp.get("/guild/<gid>/roster")
     def roster_page(gid):
         obj=guild(gid)
@@ -734,7 +952,7 @@ def install(app, connect, valid):
     def guild_page(gid):
         obj=guild(gid)
         if not can_view(obj): abort(404)
-        return render_template("portal.html",view="guild",guild=obj,data=snapshot(obj,owner(obj)),manage=owner(obj),personal=bool(g.user and personal_allowed(obj,g.user["id"])),show_roster=bool(owner(obj) or roster_visible(obj)),show_recipes=bool(owner(obj) or recipes_visible(obj)))
+        return render_template("portal.html",view="guild",guild=obj,data=snapshot(obj,owner(obj)),manage=owner(obj),personal=False,show_roster=bool(owner(obj) or roster_visible(obj)),show_recipes=bool(owner(obj) or recipes_visible(obj)))
     @bp.route("/guild/<gid>/settings",methods=["GET","POST"])
     def settings(gid):
         obj=manage(gid)

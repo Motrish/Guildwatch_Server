@@ -49,6 +49,8 @@ try:
             if mobile:
                 page.locator(".mobile-guild-nav summary").click()
                 assert page.locator(".mobile-guild-nav nav").is_visible()
+            visit("/guild/g1/character/VeryLongMainCharacterName%20Example")
+            assert page.get_by_role("heading",name="Ausrüstung").is_visible()
             visit("/guild/g1/roster")
             twink=page.locator(".twink-row")
             assert not twink.is_visible()
@@ -89,6 +91,8 @@ try:
             page.wait_for_url("**/dashboard")
             visit("/dashboard")
             visit("/guild/g1/settings")
+            visit("/guild/g1/claims")
+            visit("/my-characters")
             context.close()
         # A real WebAuthn ceremony using Chromium's virtual CTAP2 authenticator.
         origin=f"http://localhost:{server.server_port}"
